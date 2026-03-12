@@ -193,9 +193,19 @@
 (() => {
   'use strict';
 
+  /*
+   * VECTOR STROKE STORAGE
+   * ---------------------
+   * Strokes are stored as arrays of world-space points, NOT rasterised to a
+   * bitmap.  Every render re-draws all strokes through the current camera
+   * transform, so zooming in never reveals pixels — resolution is unlimited.
+   *
+   * Stroke shape:  { tool, color, sz, op, pts:[{x,y,p}, …] }
+   * Layer  shape:  { name, vis, strokes:[] }
+   */
+
   /* ═══ Constants ═══ */
-  const SZ = 4096;            // layer canvas size (px)
-  const MINZ = 0.005, MAXZ = 500;
+  const MINZ = 0.0001, MAXZ = 500;
   const HIST = 40;
 
   /* ═══ DOM ═══ */
@@ -207,8 +217,8 @@
   let cw = innerWidth, ch = innerHeight;
   const S = {
     tool:'pen', color:'#cdd6f4', sz:4, op:1,
-    cx: SZ/2, cy: SZ/2, z:1,
-    draw:false, lx:0, ly:0, lp:.5,
+    cx:0, cy:0, z:1,
+    draw:false, curStroke:null,
     pan:false, psx:0, psy:0, pcx:0, pcy:0,
     space:false,
     pinch:false, pd:0, pmx:0, pmy:0, pz0:1, pcx0:0, pcy0:0,
@@ -219,20 +229,17 @@
 
   /* ═══ Util ═══ */
   const clamp = (v,a,b) => Math.max(a,Math.min(b,v));
-  const rgba = (h,a) => `rgba(${parseInt(h.slice(1,3),16)},${parseInt(h.slice(3,5),16)},${parseInt(h.slice(5,7),16)},${a})`;
+  const rgba  = (h,a) => `rgba(${parseInt(h.slice(1,3),16)},${parseInt(h.slice(3,5),16)},${parseInt(h.slice(5,7),16)},${a})`;
   function toast(m){ toastEl.textContent=m; toastEl.classList.add('show'); clearTimeout(toastEl._t); toastEl._t=setTimeout(()=>toastEl.classList.remove('show'),2000); }
 
   /* ═══ Coord transform ═══ */
   const s2w = (sx,sy) => [(sx-cw/2)/S.z+S.cx, (sy-ch/2)/S.z+S.cy];
 
   /* ═══ Layer system ═══ */
-  function mkC(){ const c=document.createElement('canvas'); c.width=c.height=SZ; return c; }
-
   function addL(name){
-    S.layers.push({name:name||`Layer ${S.layers.length+1}`, c:mkC(), vis:true});
+    S.layers.push({name:name||`Layer ${S.layers.length+1}`, strokes:[], vis:true});
     S.ai=S.layers.length-1; rLUI();
   }
-
   function aL(){ return S.layers[S.ai]; }
 
   function rLUI(){
@@ -248,85 +255,139 @@
   }
 
   /* ═══ History ═══ */
-  function snap(){ return {ai:S.ai, ls:S.layers.map(l=>({n:l.name,v:l.vis,d:l.c.toDataURL()}))}; }
-
+  function snap(){
+    return { ai:S.ai, ls:S.layers.map(l=>({n:l.name,v:l.vis,st:JSON.parse(JSON.stringify(l.strokes))})) };
+  }
   function pU(){ S.undo.push(snap()); if(S.undo.length>HIST) S.undo.shift(); S.redo=[]; }
+  function rest(s){ S.layers=s.ls.map(x=>({name:x.n,vis:x.v,strokes:x.st})); S.ai=s.ai; rLUI(); render(); }
+  function undo(){ if(!S.undo.length)return; S.redo.push(snap()); rest(S.undo.pop()); }
+  function redo(){ if(!S.redo.length)return; S.undo.push(snap()); rest(S.redo.pop()); }
 
-  async function rest(s){
-    S.layers=[];
-    for(const x of s.ls){
-      const l={name:x.n,vis:x.v,c:mkC()};
-      await new Promise(r=>{const i=new Image();i.onload=()=>{l.c.getContext('2d').drawImage(i,0,0);r();};i.src=x.d;});
-      S.layers.push(l);
+  /* ═══ Stroke rendering (vector — called with camera transform already applied) ═══ */
+  function drawStroke(c, st){
+    const pts=st.pts; if(!pts.length) return;
+    c.save();
+    c.globalCompositeOperation = st.tool==='eraser' ? 'destination-out' : 'source-over';
+    c.lineCap='round'; c.lineJoin='round';
+
+    if(pts.length===1){
+      const {x,y,p}=pts[0], r=st.sz*(.3+p*.7)/2;
+      c.fillStyle = st.tool==='eraser' ? `rgba(0,0,0,${st.op})` : rgba(st.color,st.op);
+      c.beginPath(); c.arc(x,y,r,0,Math.PI*2); c.fill();
+    } else {
+      const col = st.tool==='eraser' ? `rgba(0,0,0,${st.op})` : rgba(st.color,st.op);
+      // Smooth bezier through midpoints with variable width per segment
+      for(let i=1;i<pts.length;i++){
+        const a=pts[i-1], b=pts[i];
+        const sz = st.sz*(.3+((a.p+b.p)/2)*.7);
+        c.lineWidth=sz; c.strokeStyle=col;
+        if(i===1){
+          // Start new path; use quadratic bezier for smoother curves
+          c.beginPath(); c.moveTo(a.x,a.y);
+        }
+        // Mid-point bezier: control=b, endpoint=midpoint(b,next) or just b for last
+        if(i<pts.length-1){
+          const nx=pts[i+1];
+          const mx=(b.x+nx.x)/2, my=(b.y+nx.y)/2;
+          // Flush current accumulated path at this width, then start new segment
+          c.quadraticCurveTo(b.x,b.y,mx,my);
+          c.stroke();
+          c.beginPath(); c.moveTo(mx,my);
+        } else {
+          c.lineTo(b.x,b.y);
+          c.stroke();
+        }
+      }
     }
-    S.ai=s.ai; rLUI(); render();
+    c.restore();
   }
 
-  async function undo(){ if(!S.undo.length)return; S.redo.push(snap()); await rest(S.undo.pop()); }
-  async function redo(){ if(!S.redo.length)return; S.undo.push(snap()); await rest(S.redo.pop()); }
+  /* ═══ Per-layer offscreen buffers (isolates eraser compositing) ═══ */
+  function getBuf(layer){
+    const dpr=devicePixelRatio||1, w=Math.ceil(cw*dpr), h=Math.ceil(ch*dpr);
+    if(!layer._buf||layer._buf.width!==w||layer._buf.height!==h){
+      layer._buf=document.createElement('canvas');
+      layer._buf.width=w; layer._buf.height=h;
+    }
+    return layer._buf;
+  }
 
-  /* ═══ Render ═══ */
+  /* ═══ Adaptive dot-grid background (world-aligned, zooms with canvas) ═══ */
+  function drawGrid(c){
+    c.save();
+    c.translate(cw/2,ch/2); c.scale(S.z,S.z); c.translate(-S.cx,-S.cy);
+
+    // Choose spacing so screen-space gap stays ~40 px
+    const raw = 40/S.z;
+    const mag = Math.pow(10, Math.floor(Math.log10(raw)));
+    const spacing = Math.ceil(raw/mag)*mag;
+    const dotR = 1.5/S.z;
+
+    const wx0=(0-cw/2)/S.z+S.cx, wy0=(0-ch/2)/S.z+S.cy;
+    const wx1=cw/S.z+wx0,        wy1=ch/S.z+wy0;
+    const x0=Math.floor(wx0/spacing)*spacing;
+    const y0=Math.floor(wy0/spacing)*spacing;
+
+    c.fillStyle='rgba(255,255,255,0.07)';
+    for(let y=y0;y<=wy1+spacing;y+=spacing)
+      for(let x=x0;x<=wx1+spacing;x+=spacing){
+        c.beginPath(); c.arc(x,y,dotR,0,Math.PI*2); c.fill();
+      }
+    c.restore();
+  }
+
+  /* ═══ Main render ═══ */
   function render(){
     const dpr=devicePixelRatio||1;
+
+    // --- Background (in CSS-pixel space) ---
     cx.setTransform(1,0,0,1,0,0);
     cx.clearRect(0,0,cvs.width,cvs.height);
     cx.scale(dpr,dpr);
-
     cx.fillStyle='#1e1e2e'; cx.fillRect(0,0,cw,ch);
+    drawGrid(cx);
 
-    cx.save();
-    cx.translate(cw/2,ch/2);
-    cx.scale(S.z,S.z);
-    cx.translate(-S.cx,-S.cy);
+    // --- Layers (blitted in physical-pixel space for crisp results) ---
+    cx.setTransform(1,0,0,1,0,0); // reset before blitting buffers
 
-    // checkerboard canvas area
-    const t=32, n=SZ/t;
-    for(let r=0;r<n;r++) for(let c=0;c<n;c++){
-      cx.fillStyle=(r+c)&1?'#252538':'#2a2a3e'; cx.fillRect(c*t,r*t,t,t);
+    for(let li=0;li<S.layers.length;li++){
+      const l=S.layers[li]; if(!l.vis) continue;
+      const buf=getBuf(l), bc=buf.getContext('2d');
+      bc.setTransform(1,0,0,1,0,0);
+      bc.clearRect(0,0,buf.width,buf.height);
+      // Camera transform (in CSS-pixel space inside the buffer)
+      bc.scale(dpr,dpr);
+      bc.save();
+      bc.translate(cw/2,ch/2); bc.scale(S.z,S.z); bc.translate(-S.cx,-S.cy);
+      for(const st of l.strokes) drawStroke(bc,st);
+      // Show in-progress stroke on the active layer
+      if(S.curStroke && li===S.ai) drawStroke(bc,S.curStroke);
+      bc.restore();
+      // Blit layer onto main canvas (physical pixels, identity transform)
+      cx.drawImage(buf,0,0);
     }
-
-    for(const l of S.layers) if(l.vis) cx.drawImage(l.c,0,0);
-    cx.restore();
 
     badge.textContent=Math.round(S.z*100)+'%';
   }
 
-  /* ═══ Drawing ═══ */
-  function stroke(x0,y0,x1,y1,p){
-    const l=aL(); if(!l||!l.vis) return;
-    const c=l.c.getContext('2d'), sz=S.sz*(.3+p*.7);
-    c.globalCompositeOperation=S.tool==='eraser'?'destination-out':'source-over';
-    c.strokeStyle=S.tool==='eraser'?`rgba(0,0,0,${S.op})`:rgba(S.color,S.op);
-    c.lineWidth=sz; c.lineCap='round'; c.lineJoin='round';
-    c.beginPath(); c.moveTo(x0,y0); c.lineTo(x1,y1); c.stroke();
-    c.globalCompositeOperation='source-over';
-  }
-
-  function dot(x,y,p){
-    const l=aL(); if(!l||!l.vis) return;
-    const c=l.c.getContext('2d'), sz=S.sz*(.3+p*.7);
-    c.globalCompositeOperation=S.tool==='eraser'?'destination-out':'source-over';
-    c.fillStyle=S.tool==='eraser'?`rgba(0,0,0,${S.op})`:rgba(S.color,S.op);
-    c.beginPath(); c.arc(x,y,sz/2,0,Math.PI*2); c.fill();
-    c.globalCompositeOperation='source-over';
-  }
-
   /* ═══ Pointer events ═══ */
-  const pr = e => (e.pressure>0)?e.pressure:0.5;
+  const pr = e => (e.pressure>0) ? e.pressure : 0.5;
 
-  cvs.addEventListener('pointerdown', e=>{
+  cvs.addEventListener('pointerdown',e=>{
     e.preventDefault(); ptrs.set(e.pointerId,e);
     if(ptrs.size>=2){ sP(); return; }
     if(S.tool==='pan'||S.space||e.button===1){
       S.pan=true; S.psx=e.clientX; S.psy=e.clientY; S.pcx=S.cx; S.pcy=S.cy;
       cvs.style.cursor='grabbing'; return;
     }
-    const [wx,wy]=s2w(e.clientX,e.clientY);
-    pU(); S.draw=true; S.lx=wx; S.ly=wy; S.lp=pr(e);
-    dot(wx,wy,S.lp); render();
+    const [wx,wy]=s2w(e.clientX,e.clientY), p=pr(e);
+    pU();
+    S.curStroke={tool:S.tool,color:S.color,sz:S.sz,op:S.op,pts:[{x:wx,y:wy,p}]};
+    S.draw=true;
+    render();
   });
 
-  cvs.addEventListener('pointermove', e=>{
+  cvs.addEventListener('pointermove',e=>{
     e.preventDefault(); ptrs.set(e.pointerId,e);
     bCur(e.clientX,e.clientY);
     if(ptrs.size>=2&&S.pinch){ dP(); return; }
@@ -335,39 +396,46 @@
       S.cy=S.pcy-(e.clientY-S.psy)/S.z;
       render(); return;
     }
-    if(S.draw){
+    if(S.draw&&S.curStroke){
       const p=pr(e), [wx,wy]=s2w(e.clientX,e.clientY);
-      stroke(S.lx,S.ly,wx,wy,(S.lp+p)/2);
-      S.lx=wx; S.ly=wy; S.lp=p; render();
+      S.curStroke.pts.push({x:wx,y:wy,p});
+      render();
     }
   });
 
-  cvs.addEventListener('pointerup', e=>{
+  cvs.addEventListener('pointerup',e=>{
     e.preventDefault(); ptrs.delete(e.pointerId);
     if(ptrs.size<2) S.pinch=false;
     if(S.pan){ S.pan=false; sC(); }
-    S.draw=false;
+    if(S.draw&&S.curStroke){
+      const l=aL(); if(l) l.strokes.push(S.curStroke);
+      S.curStroke=null; S.draw=false;
+    }
+    render();
   });
 
-  cvs.addEventListener('pointercancel', e=>{ ptrs.delete(e.pointerId); S.draw=false; S.pan=false; S.pinch=false; });
-  cvs.addEventListener('pointerleave', ()=>{ cur.style.display='none'; });
+  cvs.addEventListener('pointercancel',e=>{
+    ptrs.delete(e.pointerId);
+    if(S.draw&&S.curStroke){ const l=aL(); if(l) l.strokes.push(S.curStroke); S.curStroke=null; }
+    S.draw=false; S.pan=false; S.pinch=false; render();
+  });
+  cvs.addEventListener('pointerleave',()=>{ cur.style.display='none'; });
 
-  // Prevent iOS/Safari gestures
-  cvs.addEventListener('touchstart', e=>e.preventDefault(), {passive:false});
-  cvs.addEventListener('touchmove',  e=>e.preventDefault(), {passive:false});
-  cvs.addEventListener('touchend',   e=>e.preventDefault(), {passive:false});
+  cvs.addEventListener('touchstart', e=>e.preventDefault(),{passive:false});
+  cvs.addEventListener('touchmove',  e=>e.preventDefault(),{passive:false});
+  cvs.addEventListener('touchend',   e=>e.preventDefault(),{passive:false});
   document.addEventListener('gesturestart',  e=>e.preventDefault());
   document.addEventListener('gesturechange', e=>e.preventDefault());
 
   /* ═══ Pinch ═══ */
-  function pD(){ const p=[...ptrs.values()]; if(p.length<2) return null;
+  function pD(){ const p=[...ptrs.values()]; if(p.length<2)return null;
     const dx=p[1].clientX-p[0].clientX, dy=p[1].clientY-p[0].clientY;
-    return {d:Math.hypot(dx,dy), mx:(p[0].clientX+p[1].clientX)/2, my:(p[0].clientY+p[1].clientY)/2};
+    return {d:Math.hypot(dx,dy),mx:(p[0].clientX+p[1].clientX)/2,my:(p[0].clientY+p[1].clientY)/2};
   }
   function sP(){ S.draw=false; S.pinch=true; const d=pD(); if(!d)return;
     S.pd=d.d; S.pmx=d.mx; S.pmy=d.my; S.pz0=S.z; S.pcx0=S.cx; S.pcy0=S.cy;
   }
-  function dP(){ const d=pD(); if(!d) return;
+  function dP(){ const d=pD(); if(!d)return;
     const nz=clamp(S.pz0*(d.d/S.pd),MINZ,MAXZ);
     const wmx=(S.pmx-cw/2)/S.pz0+S.pcx0, wmy=(S.pmy-ch/2)/S.pz0+S.pcy0;
     S.z=nz; S.cx=wmx-(d.mx-cw/2)/nz; S.cy=wmy-(d.my-ch/2)/nz; render();
@@ -413,25 +481,35 @@
   $('bLay').onclick=()=>$('lPanel').classList.toggle('open');
   $('bCloseL').onclick=()=>$('lPanel').classList.remove('open');
   $('bAddL').onclick=()=>{pU();addL();render();};
-  $('bDelL').onclick=()=>{if(S.layers.length<=1)return;pU();S.layers.splice(S.ai,1);if(S.ai>=S.layers.length)S.ai--;rLUI();render();};
-  $('bMrg').onclick=()=>{if(S.ai<=0)return;pU();S.layers[S.ai-1].c.getContext('2d').drawImage(S.layers[S.ai].c,0,0);S.layers.splice(S.ai,1);S.ai--;rLUI();render();};
+  $('bDelL').onclick=()=>{ if(S.layers.length<=1)return; pU(); S.layers.splice(S.ai,1); if(S.ai>=S.layers.length)S.ai--; rLUI(); render(); };
+  $('bMrg').onclick=()=>{ if(S.ai<=0)return; pU(); S.layers[S.ai-1].strokes.push(...S.layers[S.ai].strokes); S.layers.splice(S.ai,1); S.ai--; rLUI(); render(); };
 
   $('bClr').onclick=()=>{
     if(!confirm('Clear all layers?'))return;
-    pU(); S.layers.forEach(l=>l.c.getContext('2d').clearRect(0,0,SZ,SZ)); render(); toast('Cleared');
+    pU(); S.layers.forEach(l=>l.strokes=[]); render(); toast('Cleared');
   };
 
-  /* ═══ Save / Load ═══ */
+  /* ═══ Save PNG ═══ */
   $('bPNG').onclick=()=>{
-    const ec=mkC(),ex=ec.getContext('2d');
-    ex.fillStyle='#1e1e2e'; ex.fillRect(0,0,SZ,SZ);
-    S.layers.forEach(l=>{if(l.vis)ex.drawImage(l.c,0,0);});
+    // Export at a high resolution matching the current view
+    const exportW=3840, exportH=2160;
+    const ec=document.createElement('canvas'); ec.width=exportW; ec.height=exportH;
+    const ec2=ec.getContext('2d');
+    ec2.fillStyle='#1e1e2e'; ec2.fillRect(0,0,exportW,exportH);
+    // Replicate camera transform scaled to export size
+    const scaleX=exportW/cw, scaleY=exportH/ch;
+    ec2.translate(exportW/2,exportH/2);
+    ec2.scale(S.z*scaleX,S.z*scaleY);
+    ec2.translate(-S.cx,-S.cy);
+    for(const l of S.layers){ if(!l.vis)continue; for(const st of l.strokes) drawStroke(ec2,st); }
     const a=document.createElement('a'); a.download=`drawing_${Date.now()}.png`; a.href=ec.toDataURL('image/png'); a.click();
     toast('PNG saved!');
   };
 
+  /* ═══ Save / Load project ═══ */
   function saveProj(){
-    const d={v:1,cx:S.cx,cy:S.cy,z:S.z,ai:S.ai,ls:S.layers.map(l=>({n:l.name,v:l.vis,d:l.c.toDataURL()}))};
+    const d={v:2,cx:S.cx,cy:S.cy,z:S.z,ai:S.ai,
+      ls:S.layers.map(l=>({n:l.name,v:l.vis,st:l.strokes}))};
     const b=new Blob([JSON.stringify(d)],{type:'application/json'});
     const a=document.createElement('a'); a.download=`drawing_${Date.now()}.json`; a.href=URL.createObjectURL(b); a.click();
     URL.revokeObjectURL(a.href); toast('Project saved!');
@@ -443,13 +521,8 @@
     const f=e.target.files[0]; if(!f)return;
     try{
       const d=JSON.parse(await f.text()); if(!d.ls) throw new Error('Invalid file');
-      S.layers=[];
-      for(const x of d.ls){
-        const l={name:x.n,vis:x.v,c:mkC()};
-        await new Promise(r=>{const i=new Image();i.onload=()=>{l.c.getContext('2d').drawImage(i,0,0);r();};i.onerror=r;i.src=x.d;});
-        S.layers.push(l);
-      }
-      S.ai=d.ai||0; S.cx=d.cx||SZ/2; S.cy=d.cy||SZ/2; S.z=d.z||1;
+      S.layers=d.ls.map(x=>({name:x.n,vis:x.v,strokes:x.st||[]}));
+      S.ai=d.ai||0; S.cx=d.cx||0; S.cy=d.cy||0; S.z=d.z||1;
       S.undo=[]; S.redo=[]; rLUI(); render(); toast('Loaded!');
     }catch(err){toast('Error: '+err.message);}
     e.target.value='';
@@ -470,21 +543,20 @@
   });
   document.addEventListener('keyup',e=>{if(e.key===' '){S.space=false;sC();}});
 
-  function resetV(){ S.cx=SZ/2; S.cy=SZ/2; S.z=Math.min(cw,ch)/SZ; render(); }
+  function resetV(){ S.cx=0; S.cy=0; S.z=1; render(); }
 
   /* ═══ Resize ═══ */
   function resize(){
     const dpr=devicePixelRatio||1;
-    cvs.width=innerWidth*dpr; cvs.height=innerHeight*dpr;
+    cvs.width=Math.ceil(innerWidth*dpr); cvs.height=Math.ceil(innerHeight*dpr);
     cvs.style.width=innerWidth+'px'; cvs.style.height=innerHeight+'px';
-    cw=innerWidth; ch=innerHeight; render();
+    cw=innerWidth; ch=innerHeight; render(); // layer _buf sizes checked lazily in getBuf()
   }
   addEventListener('resize',resize);
 
   /* ═══ Init ═══ */
   addL('Layer 1');
   resize();
-  resetV();
 })();
 </script>
 </body>
